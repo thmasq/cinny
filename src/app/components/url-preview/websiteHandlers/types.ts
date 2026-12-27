@@ -96,6 +96,51 @@ export type HandlerComponentProps = {
   ts: number;
 };
 
+/** Canonical RichPost v1 payload returned by the Cloudflare Worker `/embed/*` endpoints. */
+export interface RichPostAuthor {
+  name: string;
+  handle: string | null;
+  profile_url: string | null;
+  avatar_url: string | null;
+}
+
+export interface RichPostMedia {
+  kind: 'image' | 'video' | 'gif';
+  url: string;
+  poster_url: string | null;
+  width: number | null;
+  height: number | null;
+  alt: string | null;
+}
+
+export interface RichPostStat {
+  label: string;
+  value: string;
+}
+
+export interface RichPostTranslation {
+  text: string;
+  source_lang: string | null;
+  target_lang: string | null;
+  source_lang_en: string | null;
+}
+
+export interface RichPost {
+  version: number;
+  provider: string;
+  site_label: string;
+  canonical_url: string;
+  author: RichPostAuthor | null;
+  title: string | null;
+  body: string | null;
+  translation?: RichPostTranslation | null;
+  media: RichPostMedia[];
+  quote: RichPost | null;
+  stats: RichPostStat[];
+  timestamp: string | null;
+  sensitive: boolean;
+}
+
 /** Error types for website handlers */
 export class WebsiteHandlerError extends Error {
   constructor(

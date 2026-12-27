@@ -1,40 +1,55 @@
 import React, { useState, useCallback, useEffect, useRef } from 'react';
-import { Box, Button, Text, config, color } from 'folds';
+import { Box, Text, config, color } from 'folds';
 import { useClientConfig } from '../../../hooks/useClientConfig';
-import { WebsiteHandler, WebsiteHandlerResult } from './types';
+import { RichPost, RichPostMedia, WebsiteHandler, WebsiteHandlerResult } from './types';
 import * as css from '../UrlPreview.css';
-import { fetchProxied } from './utils';
+import { buildProxiedMediaUrl, fetchRichEmbed } from './utils';
 
 // Twitter/X URL patterns
 const TWITTER_PATTERNS = [
-  /^https?:\/\/(?:www\.)?twitter\.com\/[^\/]+\/status\/\d+/,
-  /^https?:\/\/(?:www\.)?x\.com\/[^\/]+\/status\/\d+/,
+  /^https?:\/\/(?:www\.|mobile\.)?(?:twitter\.com|x\.com)\/[^/]+\/status\/\d+/,
 ];
 
 const extractTweetInfo = (url: string): { username: string; tweetId: string } | null => {
-  const match = url.match(/^https?:\/\/(?:www\.)?(twitter\.com|x\.com)\/([^\/]+)\/status\/(\d+)/);
+  const match = url.match(
+    /^https?:\/\/(?:www\.|mobile\.)?(?:twitter\.com|x\.com)\/([^/]+)\/status\/(\d+)/
+  );
   if (match) {
     return {
-      username: match[2],
-      tweetId: match[3],
+      username: match[1],
+      tweetId: match[2],
     };
   }
   return null;
 };
 
-const formatNumber = (num: number): string => {
-  if (num >= 1000000) {
-    return (num / 1000000).toFixed(1).replace(/\.0$/, '') + 'M';
-  }
-  if (num >= 1000) {
-    return (num / 1000).toFixed(1).replace(/\.0$/, '') + 'K';
-  }
-  return num.toString();
+const formatLocalTimestamp = (raw: string | null): string | null => {
+  if (!raw) return null;
+  const ms = Date.parse(raw);
+  if (Number.isNaN(ms)) return raw;
+  return new Date(ms).toLocaleString(undefined, {
+    year: 'numeric',
+    month: 'short',
+    day: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+  });
 };
 
-// Helper function to generate Twitter profile URL
-const getProfileUrl = (screenName: string): string => {
-  return `https://x.com/${screenName}`;
+const statIcon = (label: string): string => {
+  switch (label.toUpperCase()) {
+    case 'REPLIES':
+      return '💬';
+    case 'REPOSTS':
+    case 'RETWEETS':
+      return '🔁';
+    case 'LIKES':
+      return '❤️';
+    case 'VIEWS':
+      return '👁️';
+    default:
+      return '•';
+  }
 };
 
 interface ImageOverlayProps {
@@ -119,57 +134,10 @@ interface TwitterEmbedProps {
 const TwitterEmbed: React.FC<TwitterEmbedProps> = ({ url }) => {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
-  const [tweetData, setTweetData] = useState<any>(null);
-  const [processedTweetData, setProcessedTweetData] = useState<any>(null);
+  const [post, setPost] = useState<RichPost | null>(null);
   const [overlayImage, setOverlayImage] = useState<{ src: string; alt: string } | null>(null);
   const containerRef = useRef<HTMLDivElement>(null);
-
-  // Clean up object URLs on unmount
-  useEffect(() => {
-    return () => {
-      if (processedTweetData) {
-        // Clean up main tweet URLs
-        if (processedTweetData.author?.avatar_url?.startsWith('blob:')) {
-          URL.revokeObjectURL(processedTweetData.author.avatar_url);
-        }
-        
-        // Clean up main tweet media
-        processedTweetData.media?.photos?.forEach((photo: any) => {
-          if (photo.url.startsWith('blob:')) {
-            URL.revokeObjectURL(photo.url);
-          }
-        });
-        processedTweetData.media?.videos?.forEach((video: any) => {
-          if (video.url.startsWith('blob:')) {
-            URL.revokeObjectURL(video.url);
-          }
-          if (video.thumbnail_url?.startsWith('blob:')) {
-            URL.revokeObjectURL(video.thumbnail_url);
-          }
-        });
-
-        // Clean up quote tweet URLs
-        if (processedTweetData.quote?.author?.avatar_url?.startsWith('blob:')) {
-          URL.revokeObjectURL(processedTweetData.quote.author.avatar_url);
-        }
-
-        // Clean up quote tweet media
-        processedTweetData.quote?.media?.photos?.forEach((photo: any) => {
-          if (photo.url.startsWith('blob:')) {
-            URL.revokeObjectURL(photo.url);
-          }
-        });
-        processedTweetData.quote?.media?.videos?.forEach((video: any) => {
-          if (video.url.startsWith('blob:')) {
-            URL.revokeObjectURL(video.url);
-          }
-          if (video.thumbnail_url?.startsWith('blob:')) {
-            URL.revokeObjectURL(video.thumbnail_url);
-          }
-        });
-      }
-    };
-  }, [processedTweetData]);
+  const { proxy } = useClientConfig();
 
   const handleImageClick = useCallback((src: string, alt: string) => {
     setOverlayImage({ src, alt });
@@ -179,22 +147,29 @@ const TwitterEmbed: React.FC<TwitterEmbedProps> = ({ url }) => {
     setOverlayImage(null);
   }, []);
 
-  const handleProfileClick = useCallback((screenName: string, event: React.MouseEvent) => {
-    event.stopPropagation();
-    window.open(getProfileUrl(screenName), '_blank', 'noopener,noreferrer');
-  }, []);
-
-  const { proxy } = useClientConfig();
+  const handleProfileClick = useCallback(
+    (profileUrl: string | null, handle: string | null, event: React.MouseEvent) => {
+      event.stopPropagation();
+      const target =
+        profileUrl && profileUrl.startsWith('https://')
+          ? profileUrl
+          : handle
+          ? `https://x.com/${handle.replace(/^@/, '')}`
+          : null;
+      if (target) {
+        window.open(target, '_blank', 'noopener,noreferrer');
+      }
+    },
+    []
+  );
 
   useEffect(() => {
     const controller = new AbortController();
     const timeoutId = setTimeout(() => {
       controller.abort();
-      setError('Request timeout');
-      setLoading(false);
     }, 10000);
 
-    const fetchAndProcessTweet = async () => {
+    const fetchTweet = async () => {
       const tweetInfo = extractTweetInfo(url);
 
       if (!tweetInfo) {
@@ -207,152 +182,13 @@ const TwitterEmbed: React.FC<TwitterEmbedProps> = ({ url }) => {
         setLoading(true);
         setError(null);
 
-        const apiUrl = `https://api.fxtwitter.com/${tweetInfo.username}/status/${tweetInfo.tweetId}`;
-        const response = await fetch(apiUrl, { signal: controller.signal });
+        const data = await fetchRichEmbed(
+          `twitter/${encodeURIComponent(tweetInfo.username)}/${tweetInfo.tweetId}`,
+          proxy,
+          { signal: controller.signal }
+        );
 
-        if (!response.ok) {
-          throw new Error(`HTTP ${response.status}: ${response.statusText}`);
-        }
-
-        const data = await response.json();
-
-        if (data.code !== 200) {
-          throw new Error(data.message || 'Failed to fetch tweet');
-        }
-
-        const tweet = data.tweet;
-        setTweetData(tweet);
-
-        const processedData = { ...tweet };
-
-        // Process main tweet author avatar
-        try {
-          if (tweet.author?.avatar_url) {
-            const res = await fetchProxied(tweet.author.avatar_url, proxy, { signal: controller.signal });
-            const blob = await res.blob();
-            processedData.author.avatar_url = URL.createObjectURL(blob);
-          }
-        } catch (e) {
-          console.warn('Failed to proxy fetch author avatar:', e);
-          processedData.author.avatar_url = tweet.author?.avatar_url;
-        }
-
-        // Process quote tweet data if it exists
-        if (tweet.quote) {
-          processedData.quote = { ...tweet.quote };
-          
-          // Process quote tweet author avatar
-          try {
-            if (tweet.quote.author?.avatar_url) {
-              const res = await fetchProxied(tweet.quote.author.avatar_url, proxy, {
-                signal: controller.signal,
-              });
-              const blob = await res.blob();
-              processedData.quote.author.avatar_url = URL.createObjectURL(blob);
-            }
-          } catch (e) {
-            console.warn('Failed to proxy fetch quote author avatar:', e);
-            processedData.quote.author.avatar_url = tweet.quote.author?.avatar_url;
-          }
-
-          // Process quote tweet photos
-          if (tweet.quote.media?.photos) {
-            processedData.quote.media = { ...tweet.quote.media };
-            processedData.quote.media.photos = [...tweet.quote.media.photos];
-            
-            for (let i = 0; i < tweet.quote.media.photos.length; i++) {
-              try {
-                const res = await fetchProxied(tweet.quote.media.photos[i].url, proxy, {
-                  signal: controller.signal,
-                });
-                const blob = await res.blob();
-                processedData.quote.media.photos[i] = {
-                  ...processedData.quote.media.photos[i],
-                  url: URL.createObjectURL(blob),
-                };
-              } catch (e) {
-                console.warn('Failed to proxy fetch quote photo:', tweet.quote.media.photos[i].url, e);
-                // Keep original URL as fallback
-              }
-            }
-          }
-
-          // Process quote tweet videos
-          if (tweet.quote.media?.videos) {
-            if (!processedData.quote.media) {
-              processedData.quote.media = { ...tweet.quote.media };
-            }
-            processedData.quote.media.videos = [...tweet.quote.media.videos];
-            
-            for (let i = 0; i < tweet.quote.media.videos.length; i++) {
-              const video = tweet.quote.media.videos[i];
-              try {
-                if (video.thumbnail_url) {
-                  const thumbRes = await fetchProxied(video.thumbnail_url, proxy, {
-                    signal: controller.signal,
-                  });
-                  const thumbBlob = await thumbRes.blob();
-                  processedData.quote.media.videos[i] = {
-                    ...processedData.quote.media.videos[i],
-                    thumbnail_url: URL.createObjectURL(thumbBlob),
-                  };
-                }
-
-                const videoRes = await fetchProxied(video.url, proxy, { signal: controller.signal });
-                const videoBlob = await videoRes.blob();
-                processedData.quote.media.videos[i] = {
-                  ...processedData.quote.media.videos[i],
-                  url: URL.createObjectURL(videoBlob),
-                };
-              } catch (e) {
-                console.warn('Failed to proxy fetch quote video:', video.url, e);
-                // Keep original URLs as fallback
-              }
-            }
-          }
-        }
-
-        // Process main tweet photos
-        if (tweet.media?.photos) {
-          for (let i = 0; i < tweet.media.photos.length; i++) {
-            try {
-              const res = await fetchProxied(tweet.media.photos[i].url, proxy, {
-                signal: controller.signal,
-              });
-              const blob = await res.blob();
-              processedData.media.photos[i].url = URL.createObjectURL(blob);
-            } catch (e) {
-              console.warn('Failed to proxy fetch photo:', tweet.media.photos[i].url, e);
-              processedData.media.photos[i].url = tweet.media.photos[i].url;
-            }
-          }
-        }
-
-        // Process main tweet videos
-        if (tweet.media?.videos) {
-          for (let i = 0; i < tweet.media.videos.length; i++) {
-            const video = tweet.media.videos[i];
-            try {
-              if (video.thumbnail_url) {
-                const thumbRes = await fetchProxied(video.thumbnail_url, proxy, {
-                  signal: controller.signal,
-                });
-                const thumbBlob = await thumbRes.blob();
-                processedData.media.videos[i].thumbnail_url = URL.createObjectURL(thumbBlob);
-              }
-
-              const videoRes = await fetchProxied(video.url, proxy, { signal: controller.signal });
-              const videoBlob = await videoRes.blob();
-              processedData.media.videos[i].url = URL.createObjectURL(videoBlob);
-            } catch (e) {
-              console.warn('Failed to proxy fetch video:', video.url, e);
-              processedData.media.videos[i].url = video.url;
-              processedData.media.videos[i].thumbnail_url = video.thumbnail_url;
-            }
-          }
-        }
-
-        setProcessedTweetData(processedData);
+        setPost(data);
         setLoading(false);
         clearTimeout(timeoutId);
 
@@ -361,11 +197,11 @@ const TwitterEmbed: React.FC<TwitterEmbedProps> = ({ url }) => {
           containerRef.current.dispatchEvent(event);
         }
       } catch (err) {
-        if (err.name === 'AbortError') {
-          console.error('TwitterEmbed: Request timeout:', err);
+        const isAbort = err instanceof Error && err.name === 'AbortError';
+        if (isAbort) {
           setError('Request timed out');
         } else {
-          console.error('TwitterEmbed: Error processing tweet:', err);
+          console.error('TwitterEmbed: Error fetching tweet:', err);
           setError(err instanceof Error ? err.message : 'Failed to load tweet');
         }
         setLoading(false);
@@ -377,17 +213,17 @@ const TwitterEmbed: React.FC<TwitterEmbedProps> = ({ url }) => {
       }
     };
 
-    fetchAndProcessTweet();
+    fetchTweet();
 
     return () => {
       controller.abort();
       clearTimeout(timeoutId);
     };
-  }, [url]);
+  }, [url, proxy]);
 
   const renderMediaGrid = useCallback(
-    (photos: any[], isQuote = false) => {
-      if (!photos || photos.length === 0) return null;
+    (photos: RichPostMedia[], isQuote = false) => {
+      if (photos.length === 0) return null;
 
       const imageStyle = {
         width: '100%',
@@ -396,13 +232,13 @@ const TwitterEmbed: React.FC<TwitterEmbedProps> = ({ url }) => {
         objectFit: 'cover' as const,
         cursor: 'pointer',
         transition: 'transform 150ms ease',
-        borderRadius: isQuote ? config.radii.R200 : '0',
+        borderRadius: isQuote ? config.radii.R300 : '0',
       };
 
       const containerStyle = isQuote
         ? {
             marginTop: config.space.S200,
-            borderRadius: config.radii.R200,
+            borderRadius: config.radii.R300,
             overflow: 'hidden',
           }
         : {
@@ -411,14 +247,15 @@ const TwitterEmbed: React.FC<TwitterEmbedProps> = ({ url }) => {
           };
 
       if (photos.length === 1) {
+        const src = buildProxiedMediaUrl(photos[0].url, proxy);
+        if (!src) return null;
+        const alt = photos[0].alt || (isQuote ? 'Quote tweet image' : 'Tweet image');
         return (
           <Box style={containerStyle}>
             <img
-              src={photos[0].url}
-              alt={isQuote ? 'Quote tweet image' : 'Tweet image'}
-              onClick={() =>
-                handleImageClick(photos[0].url, isQuote ? 'Quote tweet image' : 'Tweet image')
-              }
+              src={src}
+              alt={alt}
+              onClick={() => handleImageClick(src, alt)}
               style={imageStyle}
               onMouseEnter={(e) => {
                 e.currentTarget.style.transform = 'scale(1.02)';
@@ -450,79 +287,92 @@ const TwitterEmbed: React.FC<TwitterEmbedProps> = ({ url }) => {
       };
 
       return (
-        <Box style={{ ...containerStyle }}>
+        <Box style={containerStyle}>
           <Box style={gridStyle}>
-            {photos.map((photo: any, index: number) => (
-              <img
-                key={index}
-                src={photo.url}
-                alt={`${isQuote ? 'Quote tweet' : 'Tweet'} image ${index + 1}`}
-                onClick={() =>
-                  handleImageClick(
-                    photo.url,
-                    `${isQuote ? 'Quote tweet' : 'Tweet'} image ${index + 1}`
-                  )
-                }
-                style={imageStyle}
-                onMouseEnter={(e) => {
-                  e.currentTarget.style.transform = 'scale(1.02)';
-                }}
-                onMouseLeave={(e) => {
-                  e.currentTarget.style.transform = 'scale(1)';
-                }}
-              />
-            ))}
+            {photos.map((photo, index) => {
+              const src = buildProxiedMediaUrl(photo.url, proxy);
+              if (!src) return null;
+              const alt =
+                photo.alt || `${isQuote ? 'Quote tweet' : 'Tweet'} image ${index + 1}`;
+              return (
+                <img
+                  key={photo.url}
+                  src={src}
+                  alt={alt}
+                  onClick={() => handleImageClick(src, alt)}
+                  style={imageStyle}
+                  onMouseEnter={(e) => {
+                    e.currentTarget.style.transform = 'scale(1.02)';
+                  }}
+                  onMouseLeave={(e) => {
+                    e.currentTarget.style.transform = 'scale(1)';
+                  }}
+                />
+              );
+            })}
           </Box>
         </Box>
       );
     },
-    [handleImageClick]
+    [handleImageClick, proxy]
   );
 
-  const renderVideoGrid = useCallback((videos: any[], isQuote = false) => {
-    if (!videos || videos.length === 0) return null;
+  const renderVideoGrid = useCallback(
+    (videos: RichPostMedia[], isQuote = false) => {
+      if (videos.length === 0) return null;
 
-    const containerStyle = isQuote
-      ? {
-          marginTop: config.space.S200,
-          borderRadius: config.radii.R200,
-          overflow: 'hidden',
-        }
-      : {
-          width: '100%',
-          marginBottom: config.space.S300,
-        };
+      const containerStyle = isQuote
+        ? {
+            marginTop: config.space.S200,
+            borderRadius: config.radii.R300,
+            overflow: 'hidden',
+          }
+        : {
+            width: '100%',
+            marginBottom: config.space.S300,
+          };
 
-    const videoStyle = {
-      width: '100%',
-      height: 'auto',
-      maxHeight: '400px',
-      borderRadius: isQuote ? config.radii.R200 : '0',
-    };
+      const videoStyle = {
+        width: '100%',
+        height: 'auto',
+        maxHeight: '400px',
+        borderRadius: isQuote ? config.radii.R300 : '0',
+      };
 
-    return (
-      <Box style={containerStyle}>
-        {videos.map((video: any, index: number) => (
-          <video
-            key={index}
-            controls={video.type === 'video'}
-            autoPlay={video.type === 'gif'}
-            loop={video.type === 'gif'}
-            muted={video.type === 'gif'}
-            poster={video.thumbnail_url}
-            style={videoStyle}
-          >
-            <source src={video.url} type={video.format} />
-            Your browser does not support the video tag.
-          </video>
-        ))}
-      </Box>
-    );
-  }, []);
+      return (
+        <Box style={containerStyle}>
+          {videos.map((video) => {
+            const src = buildProxiedMediaUrl(video.url, proxy);
+            if (!src) return null;
+            const poster = buildProxiedMediaUrl(video.poster_url, proxy);
+            const isGif = video.kind === 'gif';
+            return (
+              <video
+                key={video.url}
+                src={src}
+                controls={!isGif}
+                autoPlay={isGif}
+                loop={isGif}
+                muted={isGif}
+                playsInline
+                preload="metadata"
+                poster={poster}
+                style={videoStyle}
+              >
+                Your browser does not support the video tag.
+              </video>
+            );
+          })}
+        </Box>
+      );
+    },
+    [proxy]
+  );
 
-  const renderQuoteTweet = () => {
-    const { quote } = processedTweetData;
-    if (!quote) return null;
+  const renderQuoteTweet = (quote: RichPost) => {
+    const quoteAvatar = buildProxiedMediaUrl(quote.author?.avatar_url, proxy);
+    const quotePhotos = quote.media.filter((m) => m.kind === 'image');
+    const quoteVideos = quote.media.filter((m) => m.kind === 'video' || m.kind === 'gif');
 
     return (
       <Box
@@ -538,54 +388,59 @@ const TwitterEmbed: React.FC<TwitterEmbedProps> = ({ url }) => {
           gap: config.space.S200,
         }}
       >
-        {/* Quote tweet author header */}
-        <Box direction="Row" alignItems="Center" gap="200">
-          {quote.author.avatar_url && (
-            <img
-              src={quote.author.avatar_url}
-              alt={`${quote.author.name} avatar`}
-              style={{
-                width: '18px',
-                height: '18px',
-                borderRadius: '50%',
-                flexShrink: 0,
-              }}
-            />
-          )}
-          <Box direction="Column">
-            <Text 
-              size="T200" 
-              style={{ 
-                fontWeight: 600, 
-                lineHeight: '1.2',
-                cursor: 'pointer',
-                textDecoration: 'none',
-                color: color.Primary.Main,
-              }}
-              onClick={(e) => handleProfileClick(quote.author.screen_name, e)}
-              onMouseEnter={(e) => {
-                e.currentTarget.style.textDecoration = 'underline';
-              }}
-              onMouseLeave={(e) => {
-                e.currentTarget.style.textDecoration = 'none';
-              }}
-            >
-              {quote.author.name}
-            </Text>
-            <Text
-              size="T200"
-              style={{ color: color.Surface.OnContainer, opacity: 0.6 }}
-            >
-              @{quote.author.screen_name}
-            </Text>
+        {quote.author && (
+          <Box direction="Row" alignItems="Center" gap="200">
+            {quoteAvatar && (
+              <img
+                src={quoteAvatar}
+                alt={`${quote.author.name} avatar`}
+                style={{
+                  width: '18px',
+                  height: '18px',
+                  borderRadius: '50%',
+                  flexShrink: 0,
+                }}
+              />
+            )}
+            <Box direction="Column">
+              <Text
+                size="T200"
+                style={{
+                  fontWeight: 600,
+                  lineHeight: '1.2',
+                  cursor: 'pointer',
+                  textDecoration: 'none',
+                  color: color.Primary.Main,
+                }}
+                onClick={(e) =>
+                  handleProfileClick(
+                    quote.author?.profile_url ?? null,
+                    quote.author?.handle ?? null,
+                    e
+                  )
+                }
+                onMouseEnter={(e) => {
+                  e.currentTarget.style.textDecoration = 'underline';
+                }}
+                onMouseLeave={(e) => {
+                  e.currentTarget.style.textDecoration = 'none';
+                }}
+              >
+                {quote.author.name}
+              </Text>
+              {quote.author.handle && (
+                <Text size="T200" style={{ color: color.Surface.OnContainer, opacity: 0.6 }}>
+                  {quote.author.handle}
+                </Text>
+              )}
+            </Box>
           </Box>
-        </Box>
+        )}
 
-        {/* Quote tweet text with proper line wrapping */}
-        {quote.text && (
-          <Text 
-            size="T200" 
-            style={{ 
+        {quote.body && (
+          <Text
+            size="T200"
+            style={{
               lineHeight: '1.4',
               whiteSpace: 'pre-wrap',
               wordWrap: 'break-word',
@@ -596,89 +451,87 @@ const TwitterEmbed: React.FC<TwitterEmbedProps> = ({ url }) => {
               minWidth: 0,
             }}
           >
-            {quote.text}
+            {quote.body}
           </Text>
         )}
 
-        {/* Quote tweet media */}
-        {quote.media?.photos && renderMediaGrid(quote.media.photos, true)}
-        {quote.media?.videos && renderVideoGrid(quote.media.videos, true)}
+        {renderMediaGrid(quotePhotos, true)}
+        {renderVideoGrid(quoteVideos, true)}
       </Box>
     );
   };
 
   if (loading) {
     return (
-      <>
-        <Box
-          ref={containerRef}
-          className={css.UrlPreview}
-          direction="Column"
-          alignItems="Center"
-          justifyContent="Center"
-          style={{
-            borderRadius: config.radii.R300,
-            backgroundColor: color.Surface.Container,
-            maxWidth: '500px',
-            minHeight: '150px',
-            padding: config.space.S400,
-          }}
-          data-embed-container
-          data-twitter-embed
-        >
-          <Box direction="Column" alignItems="Center" gap="300">
-            <div
-              style={{
-                width: '24px',
-                height: '24px',
-                border: '2px solid transparent',
-                borderTop: `2px solid ${color.Primary.Main}`,
-                borderRadius: '50%',
-                animation: 'spin 1s linear infinite',
-              }}
-            />
-            <Text size="T300" align="Center" style={{ opacity: 0.7 }}>
-              Loading tweet...
-            </Text>
-          </Box>
-        </Box>
-      </>
-    );
-  }
-
-  if (error || !processedTweetData) {
-    return (
-      <>
-        <Box
-          ref={containerRef}
-          className={css.UrlPreview}
-          direction="Column"
-          alignItems="Center"
-          justifyContent="Center"
-          style={{
-            borderRadius: config.radii.R300,
-            backgroundColor: color.Surface.Container,
-            maxWidth: '500px',
-            minHeight: '120px',
-            padding: config.space.S400,
-          }}
-          data-embed-container
-          data-twitter-embed
-        >
-          <Text size="T300" align="Center" style={{ color: color.Critical.Main }}>
-            Failed to load tweet
+      <Box
+        ref={containerRef}
+        className={css.UrlPreview}
+        direction="Column"
+        alignItems="Center"
+        justifyContent="Center"
+        style={{
+          borderRadius: config.radii.R300,
+          backgroundColor: color.Surface.Container,
+          maxWidth: '500px',
+          minHeight: '150px',
+          padding: config.space.S400,
+        }}
+        data-embed-container
+        data-twitter-embed
+      >
+        <Box direction="Column" alignItems="Center" gap="300">
+          <div
+            style={{
+              width: '24px',
+              height: '24px',
+              border: '2px solid transparent',
+              borderTop: `2px solid ${color.Primary.Main}`,
+              borderRadius: '50%',
+              animation: 'spin 1s linear infinite',
+            }}
+          />
+          <Text size="T300" align="Center" style={{ opacity: 0.7 }}>
+            Loading tweet...
           </Text>
-          {error && (
-            <Text size="T200" align="Center" style={{ opacity: 0.7, marginTop: config.space.S200 }}>
-              {error}
-            </Text>
-          )}
         </Box>
-      </>
+      </Box>
     );
   }
 
-  const tweet = processedTweetData;
+  if (error || !post) {
+    return (
+      <Box
+        ref={containerRef}
+        className={css.UrlPreview}
+        direction="Column"
+        alignItems="Center"
+        justifyContent="Center"
+        style={{
+          borderRadius: config.radii.R300,
+          backgroundColor: color.Surface.Container,
+          maxWidth: '500px',
+          minHeight: '120px',
+          padding: config.space.S400,
+        }}
+        data-embed-container
+        data-twitter-embed
+      >
+        <Text size="T300" align="Center" style={{ color: color.Critical.Main }}>
+          Failed to load tweet
+        </Text>
+        {error && (
+          <Text size="T200" align="Center" style={{ opacity: 0.7, marginTop: config.space.S200 }}>
+            {error}
+          </Text>
+        )}
+      </Box>
+    );
+  }
+
+  const avatarSrc = buildProxiedMediaUrl(post.author?.avatar_url, proxy);
+  const photos = post.media.filter((m) => m.kind === 'image');
+  const videos = post.media.filter((m) => m.kind === 'video' || m.kind === 'gif');
+  const timestamp = formatLocalTimestamp(post.timestamp);
 
   return (
     <>
@@ -698,7 +551,7 @@ const TwitterEmbed: React.FC<TwitterEmbedProps> = ({ url }) => {
         data-embed-container
         data-twitter-embed
       >
-        {/* Author Header - Section 1 */}
+        {/* Author Header */}
         <Box
           direction="Row"
           alignItems="Center"
@@ -712,10 +565,10 @@ const TwitterEmbed: React.FC<TwitterEmbedProps> = ({ url }) => {
             display: 'flex',
           }}
         >
-          {tweet.author?.avatar_url && (
+          {avatarSrc && (
             <img
-              src={tweet.author.avatar_url}
-              alt={`${tweet.author.name} avatar`}
+              src={avatarSrc}
+              alt={`${post.author?.name || 'Author'} avatar`}
               style={{
                 width: '40px',
                 height: '40px',
@@ -726,16 +579,22 @@ const TwitterEmbed: React.FC<TwitterEmbedProps> = ({ url }) => {
             />
           )}
           <Box direction="Column">
-            <Text 
-              size="T300" 
-              style={{ 
-                fontWeight: 'bold', 
+            <Text
+              size="T300"
+              style={{
+                fontWeight: 'bold',
                 lineHeight: '1.2',
                 cursor: 'pointer',
                 textDecoration: 'none',
                 color: color.Primary.Main,
               }}
-              onClick={(e) => handleProfileClick(tweet.author?.screen_name || 'unknown', e)}
+              onClick={(e) =>
+                handleProfileClick(
+                  post.author?.profile_url ?? null,
+                  post.author?.handle ?? null,
+                  e
+                )
+              }
               onMouseEnter={(e) => {
                 e.currentTarget.style.textDecoration = 'underline';
               }}
@@ -743,23 +602,25 @@ const TwitterEmbed: React.FC<TwitterEmbedProps> = ({ url }) => {
                 e.currentTarget.style.textDecoration = 'none';
               }}
             >
-              {tweet.author?.name || 'Unknown User'}
+              {post.author?.name || 'Unknown User'}
             </Text>
-            <Text size="T200" style={{ color: color.Surface.OnContainer, opacity: 0.7 }}>
-              @{tweet.author?.screen_name || 'unknown'}
-            </Text>
+            {post.author?.handle && (
+              <Text size="T200" style={{ color: color.Surface.OnContainer, opacity: 0.7 }}>
+                {post.author.handle}
+              </Text>
+            )}
           </Box>
         </Box>
 
-        {/* Tweet Text - Section 2 with improved line wrapping */}
-        {tweet.text && (
+        {/* Tweet Text */}
+        {post.body && (
           <Box
             style={{
               paddingLeft: config.space.S400,
               paddingRight: config.space.S400,
               marginBottom: config.space.S300,
               width: '100%',
-              minWidth: 0, // Allow shrinking
+              minWidth: 0,
             }}
           >
             <Text
@@ -773,61 +634,67 @@ const TwitterEmbed: React.FC<TwitterEmbedProps> = ({ url }) => {
                 hyphens: 'auto',
                 display: 'block',
                 width: '100%',
-                minWidth: 0, // Allow shrinking
+                minWidth: 0,
               }}
             >
-              {tweet.text}
+              {post.body}
             </Text>
           </Box>
         )}
 
-        {/* Quote Tweet - Section 3 (if exists) */}
-        {tweet.quote && renderQuoteTweet()}
+        {/* Quote Tweet */}
+        {post.quote && renderQuoteTweet(post.quote)}
 
-        {/* Main Tweet Media Section - Section 4 */}
-        {tweet.media?.photos && renderMediaGrid(tweet.media.photos, false)}
-        {tweet.media?.videos && renderVideoGrid(tweet.media.videos, false)}
+        {/* Media */}
+        {renderMediaGrid(photos, false)}
+        {renderVideoGrid(videos, false)}
 
-        {/* Stats Section - Section 5 */}
-        <Box
-          direction="Row"
-          alignItems="Center"
-          gap="400"
-          style={{
-            paddingTop: config.space.S100,
-            paddingLeft: config.space.S400,
-            paddingRight: config.space.S400,
-            paddingBottom: config.space.S200,
-            width: '100%',
-            display: 'flex',
-          }}
-        >
-          <Text size="T200" style={{ color: color.Surface.OnContainer }}>
-            🔁 {formatNumber(tweet.retweets || 0)}
-          </Text>
-          <Text size="T200" style={{ color: color.Surface.OnContainer }}>
-            ❤️ {formatNumber(tweet.likes || 0)}
-          </Text>
-          {tweetData.views && (
-            <Text size="T200" style={{ color: color.Surface.OnContainer }}>
-              👁️ {formatNumber(tweetData.views)}
-            </Text>
-          )}
-        </Box>
+        {/* Stats & Timestamp */}
+        {(post.stats.length > 0 || timestamp) && (
+          <Box
+            direction="Row"
+            alignItems="Center"
+            gap="400"
+            style={{
+              paddingTop: config.space.S100,
+              paddingLeft: config.space.S400,
+              paddingRight: config.space.S400,
+              paddingBottom: config.space.S200,
+              width: '100%',
+              display: 'flex',
+              flexWrap: 'wrap',
+            }}
+          >
+            {post.stats.map((stat) => (
+              <Text
+                key={stat.label}
+                size="T200"
+                style={{ color: color.Surface.OnContainer }}
+                title={stat.label}
+              >
+                {statIcon(stat.label)} {stat.value}
+              </Text>
+            ))}
+            {timestamp && (
+              <Text
+                size="T200"
+                style={{
+                  color: color.Surface.OnContainer,
+                  opacity: 0.6,
+                  marginLeft: 'auto',
+                }}
+              >
+                {timestamp}
+              </Text>
+            )}
+          </Box>
+        )}
       </Box>
 
       {/* Image Overlay Modal */}
       {overlayImage && (
         <ImageOverlay src={overlayImage.src} alt={overlayImage.alt} onClose={handleCloseOverlay} />
       )}
-
-      {/* Add spinning animation styles */}
-      <style jsx>{`
-        @keyframes spin {
-          0% { transform: rotate(0deg); }
-          100% { transform: rotate(360deg); }
-        }
-      `}</style>
     </>
   );
 };

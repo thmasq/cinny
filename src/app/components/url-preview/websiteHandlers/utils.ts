@@ -4,6 +4,7 @@ import {
   CreateHandlerOptions,
   WebsiteHandlerError,
   HandlerComponentProps,
+  RichPost,
 } from './types';
 
 /**
@@ -125,18 +126,96 @@ export function withErrorBoundary<P extends HandlerComponentProps>(
 }
 
 /**
- * Makes a proxied fetch request through a configured proxy server.
- *
- * This version uses a proxy path format similar to:
- * curl "http://127.0.0.1:8080/proxy/https://video.twimg.com/...mp4"
+ * Normalizes the configured proxy server into an origin base URL without a
+ * trailing slash or legacy `/proxy` suffix.
+ */
+export function buildProxyBase(proxyServer: string): string {
+  const trimmed = proxyServer
+    .trim()
+    .replace(/\/+$/, '')
+    .replace(/\/proxy$/i, '');
+
+  if (/^https?:\/\//i.test(trimmed)) {
+    return trimmed;
+  }
+  if (trimmed.startsWith('localhost') || trimmed.startsWith('127.0.0.1')) {
+    return `http://${trimmed}`;
+  }
+  return `https://${trimmed}`;
+}
+
+/**
+ * Rewrites an `https://` media URL to stream through the Worker `/proxy/` route
+ * (supporting HTTP `Range` requests for videos).
+ */
+export function buildProxiedMediaUrl(
+  url: string | null | undefined,
+  proxyServer: string | undefined
+): string | undefined {
+  if (!url) return undefined;
+  const trimmed = url.trim();
+  if (!trimmed.startsWith('https://')) return undefined;
+  if (!proxyServer) return trimmed;
+  return `${buildProxyBase(proxyServer)}/proxy/${trimmed}`;
+}
+
+/**
+ * Fetches a normalized `RichPost` v1 JSON payload from the Worker `/embed/<provider>/...` route.
+ */
+export async function fetchRichEmbed(
+  providerPath: string,
+  proxyServer: string | undefined,
+  options: RequestInit & { lang?: string } = {}
+): Promise<RichPost> {
+  if (!proxyServer) {
+    throw new Error('Proxy server is not configured');
+  }
+
+  const { lang, ...fetchOptions } = options;
+  const cleanPath = providerPath.replace(/^\/+/, '');
+  const query = lang ? `?lang=${encodeURIComponent(lang.trim().toLowerCase())}` : '';
+  const embedUrl = `${buildProxyBase(proxyServer)}/embed/${cleanPath}${query}`;
+
+  const response = await fetch(embedUrl, {
+    ...fetchOptions,
+    headers: {
+      Accept: 'application/json',
+      ...fetchOptions.headers,
+    },
+  });
+
+  if (!response.ok) {
+    let detail = response.statusText;
+    try {
+      const errBody = await response.json();
+      if (typeof errBody?.error === 'string' && errBody.error) {
+        detail = errBody.error;
+      }
+    } catch {
+      // Ignore non-JSON error bodies
+    }
+    throw new Error(`HTTP ${response.status}: ${detail}`);
+  }
+
+  const data = (await response.json()) as RichPost;
+  if (!data || data.version !== 1) {
+    throw new Error('Unexpected embed response format');
+  }
+
+  return data;
+}
+
+/**
+ * Makes a proxied fetch request through the Worker `/proxy/<https://...>` route.
  *
  * @param url - The original URL to fetch through the proxy
+ * @param proxyServer - Configured proxy origin/host
  * @param options - Optional fetch options
  * @returns Promise<Response> - The fetch response from the proxied request
  */
- export async function fetchProxied(
-  url: string, 
-  proxyServer: string | undefined, 
+export async function fetchProxied(
+  url: string,
+  proxyServer: string | undefined,
   options: RequestInit = {}
 ): Promise<Response> {
   if (!proxyServer) {
@@ -144,13 +223,14 @@ export function withErrorBoundary<P extends HandlerComponentProps>(
   }
 
   try {
-    // Remove protocol from proxyServer if present
-    const cleanProxyServer = proxyServer.replace(/^https?:\/\//, '');
-    const proxyUrl = `https://${cleanProxyServer}/proxy/${url}`;
-
+    const proxyUrl = `${buildProxyBase(proxyServer)}/proxy/${url}`;
     const response = await fetch(proxyUrl, {
       ...options,
     });
+
+    if (!response.ok) {
+      throw new Error(`HTTP ${response.status}: ${response.statusText}`);
+    }
 
     return response;
   } catch (error) {
